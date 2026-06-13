@@ -11,9 +11,11 @@ import json
 import os
 import queue
 import shutil
+import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from datetime import datetime, date, timedelta
 
 import tkinter as tk
@@ -35,6 +37,7 @@ WEEKLY_DIR = os.path.join(DATA_DIR, "weekly")
 CONFIG_PATH = os.path.join(BASE, "config.json")
 STATE_PATH = os.path.join(DATA_DIR, "_state.json")
 BACKUP_DIR = os.path.join(DATA_DIR, ".backups")  # 自动备份，永不被覆盖逻辑删除
+SECRETS_PATH = os.path.join(BASE, "secrets.json")  # gitignore；放 Kimi key / VM 信息
 
 # ---- 配色（柔和、克制，绿色作为强调色，呼应握力曲线） ----
 C_BG = "#f4f6f8"      # 窗口底色
@@ -205,6 +208,120 @@ def collect_grip_dual(days=30):
     return out
 
 
+# ---------------------------------------------------------------- 密钥 / 外部集成
+def load_secrets():
+    """读取本地 secrets.json（gitignore，不入库）。缺失则返回 {}。"""
+    return load_json(SECRETS_PATH, {})
+
+
+def kimi_structure_todos(text):
+    """把自由文本交给 Moonshot Kimi，整理成结构化待办，返回 [str, ...]。
+    key/模型从 secrets.json 读（也兼容环境变量），绝不硬编码进仓库。"""
+    sec = load_secrets()
+    key = sec.get("moonshot_api_key") or os.environ.get("MOONSHOT_API_KEY", "")
+    if not key:
+        raise RuntimeError(
+            "没配置 Moonshot key。\n在 dayboard\\secrets.json 里填 moonshot_api_key，"
+            "或设环境变量 MOONSHOT_API_KEY。")
+    base = (sec.get("moonshot_base_url") or "https://api.moonshot.cn/v1").rstrip("/")
+    model = sec.get("moonshot_model") or "kimi-k2-0905-preview"
+    sys_prompt = (
+        "你是一个把零散口语想法整理成当日待办清单的助手。"
+        "用户会给你一段随手敲的文字，可能很乱、有口语、有多件事混在一起。"
+        "请抽取出其中可执行的待办项，每条简洁、动词开头、一件事一条，"
+        "保持用户原本的语言（中文就中文）。不要编造用户没提到的任务，"
+        "不要加序号。只输出 JSON：{\"todos\": [\"...\", \"...\"]}。")
+    body = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": text.strip()},
+        ],
+        "temperature": 0.3,
+        "response_format": {"type": "json_object"},
+    }
+    req = urllib.request.Request(
+        base + "/chat/completions",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Authorization": "Bearer " + key,
+                 "Content-Type": "application/json"},
+        method="POST")
+    with urllib.request.urlopen(req, timeout=60) as r:
+        resp = json.load(r)
+    content = resp["choices"][0]["message"]["content"]
+    try:
+        data = json.loads(content)
+        items = data.get("todos", []) if isinstance(data, dict) else data
+    except (json.JSONDecodeError, AttributeError):
+        # 兜底：按行拆
+        items = [ln.strip(" -•\t") for ln in content.splitlines() if ln.strip()]
+    return [str(t).strip() for t in items if str(t).strip()]
+
+
+def build_day_markdown(rec):
+    """把一天的记录渲染成给 OpenClaw 看的 Markdown 摘要。"""
+    d = rec.get("date", "")
+    lines = [f"# Dayboard · {d}", ""]
+    gl, gr = rec.get("grip_left", ""), rec.get("grip_right", "")
+    if gl or gr:
+        note = rec.get("grip_note", "")
+        lines.append(f"**握力**：左 {gl or '-'} / 右 {gr or '-'} kg"
+                     + (f"（{note}）" if note else ""))
+    intent = (rec.get("intentions") or "").strip()
+    if intent:
+        lines += ["", "**今日意图**", intent]
+    todos = rec.get("todos", [])
+    if todos:
+        done = sum(1 for it in todos if it.get("done"))
+        lines += ["", f"**今日 to-do（{done}/{len(todos)}）**"]
+        for it in todos:
+            lines.append(f"- [{'x' if it.get('done') else ' '}] {it.get('text','')}")
+    review = (rec.get("yesterday_review") or "").strip()
+    if review:
+        lines += ["", "**昨日回顾**", review]
+    lines.append("")
+    return "\n".join(lines)
+
+
+def push_to_openclaw_sync(rec):
+    """把当日摘要单向 SSH 推送到 VM（OpenClaw 工作目录）。
+    复用免密 SSH；非阻塞由调用方用线程包。返回 (ok, msg)。"""
+    oc = load_secrets().get("openclaw", {})
+    if not oc.get("enabled"):
+        return False, "未启用（secrets.json 里 openclaw.enabled=false）"
+    host = oc.get("ssh_host", "")
+    user = oc.get("ssh_user", "")
+    remote_dir = oc.get("remote_dir", "~/workspace/dayboard")
+    if not host or not user:
+        return False, "secrets.json 里缺 openclaw.ssh_host / ssh_user"
+    md = build_day_markdown(rec)
+    tmp = os.path.join(DATA_DIR, ".oc_push.md")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(md)
+    target = f"{user}@{host}"
+    remote_file = remote_dir.rstrip("/") + "/" + rec.get("date", "day") + ".md"
+    no_window = {"creationflags": 0x08000000} if os.name == "nt" else {}
+    common = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
+              "-o", "StrictHostKeyChecking=accept-new"]
+    try:
+        # 先确保远端目录存在
+        subprocess.run(["ssh"] + common + [target, f"mkdir -p {remote_dir}"],
+                       capture_output=True, timeout=20, **no_window)
+        r = subprocess.run(
+            ["scp"] + common + [tmp, f"{target}:{remote_file}"],
+            capture_output=True, timeout=25, **no_window)
+        if r.returncode == 0:
+            return True, f"已推送到 {target}:{remote_file}"
+        return False, (r.stderr.decode("utf-8", "ignore").strip()
+                       or f"scp 退出码 {r.returncode}")
+    except FileNotFoundError:
+        return False, "找不到 ssh/scp 命令（需要 Windows OpenSSH 客户端）"
+    except subprocess.TimeoutExpired:
+        return False, "连接超时——VM 没开机或不在同一网络？"
+    except Exception as e:
+        return False, str(e)
+
+
 # ---------------------------------------------------------------- 样式
 def setup_style(root):
     style = ttk.Style(root)
@@ -357,6 +474,7 @@ class Dayboard(tk.Tk):
         if HAS_TRAY:
             self._start_tray()
         self.after(800, self.poll_events)
+        self.after(1500, self.catchup_missed)  # 启动补弹当天错过的提醒
 
     def _build_menu(self):
         m = tk.Menu(self)
@@ -430,6 +548,39 @@ class Dayboard(tk.Tk):
             pass
         self.after(800, self.poll_events)
 
+    def catchup_missed(self):
+        """启动时补弹『当天、此刻之前、还没弹过』的提醒；昨天及更早的不补。
+        靠 _state.json 里按天重置的 fired 记录判断有没有弹过。"""
+        try:
+            cfg = self.config_data
+            now_hm = datetime.now().strftime("%H:%M")
+            st = self.scheduler._state()  # 跨天会自动清空
+            fired = st["fired"]
+
+            def due(t):  # 合法 HH:MM 且时间点已过
+                return isinstance(t, str) and len(t) == 5 and t <= now_hm
+
+            missed = []
+            if due(cfg.get("morning_routine_time")) and "morning" not in fired:
+                self.scheduler._mark(st, "morning")
+                missed.append(("morning", None))
+            wr = cfg.get("weekly_review", {})
+            if (date.today().weekday() == wr.get("weekday") and due(wr.get("time"))
+                    and "weekly" not in fired):
+                self.scheduler._mark(st, "weekly")
+                missed.append(("weekly", None))
+            for rem in cfg.get("reminders", []):
+                key = "rem_" + rem.get("id", rem.get("time", ""))
+                if due(rem.get("time")) and key not in fired:
+                    self.scheduler._mark(st, key)
+                    missed.append(("reminder", rem))
+            for ev in missed:
+                self.events.put(ev)
+            if missed:
+                print(f"catch-up: 补弹 {len(missed)} 条当天错过的提醒")
+        except Exception as e:
+            print("catchup error:", e)
+
     def fire_morning(self):
         self.show_window()
         self.nb.select(self.tab_today)
@@ -492,6 +643,8 @@ class TodayTab(ttk.Frame):
         self.e_new.bind("<Return>", lambda e: self.add_todo())
         ttk.Button(add, text="添加", style="Accent.TButton",
                    command=self.add_todo).pack(side="left", padx=(8, 0))
+        ttk.Button(add, text="✨ AI 整理", command=self.open_kimi).pack(
+            side="left", padx=(6, 0))
 
         # 可滚动的 to-do 列表
         wrap = ttk.Frame(todo, style="Card.TFrame")
@@ -588,6 +741,68 @@ class TodayTab(ttk.Frame):
         save_day(self.rec)
         self.render_todos()
 
+    def open_kimi(self):
+        """弹出输入框：自由文本 → Kimi → 结构化待办，自动加入今日。"""
+        dlg = tk.Toplevel(self)
+        dlg.title("Kimi 整理成待办")
+        dlg.configure(bg=C_CARD)
+        dlg.geometry("480x380")
+        dlg.attributes("-topmost", True)
+        tk.Label(dlg, text="把今天想做的事随手敲下来，Kimi 帮你拆成待办",
+                 bg=C_CARD, fg=C_INK, font=F_H2).pack(anchor="w", padx=16, pady=(14, 2))
+        tk.Label(dlg, text="（一段话、口语、几件事混着写都行）",
+                 bg=C_CARD, fg=C_SUB, font=F_SM).pack(anchor="w", padx=16)
+        txt = tk.Text(dlg, height=8, font=F, wrap="word", relief="flat",
+                      bg="#f7f9fb", fg=C_INK, padx=10, pady=8,
+                      highlightthickness=1, highlightbackground=C_LINE)
+        txt.pack(fill="both", expand=True, padx=16, pady=10)
+        txt.focus_set()
+        status = tk.Label(dlg, text="", bg=C_CARD, fg=C_SUB, font=F_SM)
+        status.pack(anchor="w", padx=16)
+        bar = tk.Frame(dlg, bg=C_CARD)
+        bar.pack(fill="x", padx=16, pady=(0, 14))
+        btn = ttk.Button(bar, text="整理成待办", style="Accent.TButton")
+        btn.pack(side="right")
+        ttk.Button(bar, text="取消", command=dlg.destroy).pack(side="right", padx=8)
+
+        def done(items):
+            if not items:
+                status.config(text="没解析出待办，换种说法再试？")
+                btn.config(state="normal")
+                return
+            for t in items:
+                self.rec["todos"].append({"text": t, "done": False})
+            save_day(self.rec)
+            self.render_todos()
+            dlg.destroy()
+            messagebox.showinfo("已添加",
+                                f"Kimi 整理出 {len(items)} 条待办，已加入今日。",
+                                parent=self)
+
+        def fail(msg):
+            btn.config(state="normal")
+            status.config(text="失败：" + msg.splitlines()[0])
+            messagebox.showerror("Kimi 整理失败", msg, parent=dlg)
+
+        def run():
+            raw = txt.get("1.0", "end").strip()
+            if not raw:
+                status.config(text="先写点东西。")
+                return
+            btn.config(state="disabled")
+            status.config(text="Kimi 整理中…")
+
+            def work():
+                try:
+                    items = kimi_structure_todos(raw)
+                    self.app.after(0, lambda: done(items))
+                except Exception as e:
+                    msg = str(e)
+                    self.app.after(0, lambda: fail(msg))
+            threading.Thread(target=work, daemon=True).start()
+
+        btn.config(command=run)
+
     def toggle_todo(self, idx, var):
         self.rec["todos"][idx]["done"] = bool(var.get())
         save_day(self.rec)
@@ -647,7 +862,19 @@ class TodayTab(ttk.Frame):
         save_day(self.rec)
         if hasattr(self.app, "tab_trend"):
             self.app.tab_trend.redraw()
+        self.maybe_push_openclaw()
         messagebox.showinfo("已保存", "今日记录已保存到本地。", parent=self)
+
+    def maybe_push_openclaw(self):
+        """启用了就在后台单向推一份当日摘要到 VM（OpenClaw 能看到），不阻塞 UI。"""
+        if not load_secrets().get("openclaw", {}).get("enabled"):
+            return
+        rec = json.loads(json.dumps(self.rec))  # 快照，避免线程里被改
+
+        def work():
+            ok, msg = push_to_openclaw_sync(rec)
+            print(("openclaw push ok: " if ok else "openclaw push fail: ") + msg)
+        threading.Thread(target=work, daemon=True).start()
 
     @staticmethod
     def _set_entry(e, v):
