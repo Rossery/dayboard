@@ -1,0 +1,18 @@
+# 个人数据，绝不开源（每日握力/计划/回顾/意图 + 备份 + 调度状态）
+data/
+config.json
+
+# 机器相关：含绝对路径 / 用户名
+start_dayboard.vbs
+
+# 密钥：将来接 Kimi / OpenClaw 用，永不提交
+.env
+secrets.json
+*.key
+
+# Python / OS
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+Thumbs.db

@@ -1,0 +1,16 @@
+{
+  "morning_routine_time": "08:00",
+  "weekly_review": {
+    "weekday": 6,
+    "time": "20:00"
+  },
+  "reminders": [
+    {
+      "id": "phone_1130",
+      "time": "11:30",
+      "title": "把手机丢出去",
+      "message": "把手机放到另一个房间 / 抽屉里。\n\n物理隔离 > 当场自控。\n这条提醒只是过渡脚手架，目标是让放下手机变成默认动作。",
+      "snooze": true
+    }
+  ]
+}
